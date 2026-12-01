@@ -45,7 +45,7 @@ OTLP = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").rstrip("/")
 HOSTNAME = socket.gethostname()
 STARTED_AT = time.time()
 
-MENU = {"chai": 10, "coffee": 15, "samosa": 12, "biscuit": 5}
+MENU = {"chai": 10, "coffee": 15, "samosa": 12, "biscuit": 5, "vada": 8}
 BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0)
 
 # ----------------------------------------------------------------- state
