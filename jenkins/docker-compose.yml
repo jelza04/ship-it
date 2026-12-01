@@ -1,0 +1,20 @@
+# Jenkins for the lab:  docker compose -f jenkins/docker-compose.yml up -d --build
+services:
+  jenkins:
+    build: .
+    container_name: jenkins
+    # LAB ONLY: root + the Docker socket = full control of your Docker. Fine on your own PC, never on a shared server
+    # (there you would use separate build agents, see "Level up").
+    user: root
+    ports:
+      - "8080:8080" # the web UI
+      - "50000:50000" # for build agents (later)
+    volumes:
+      - jenkins_home:/var/jenkins_home # jobs, builds, credentials survive restarts
+      - /var/run/docker.sock:/var/run/docker.sock # docker build/push use Docker Desktop's engine
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # so Jenkins can reach the Kubernetes API on your PC
+    restart: unless-stopped
+
+volumes:
+  jenkins_home:
