@@ -11,3 +11,4 @@ rendered.yaml
 jenkins/kubeconfig
 *.kubeconfig
 .env
+docs/
