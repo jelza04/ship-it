@@ -1,0 +1,18 @@
+# The two environments. Both ENFORCE Pod Security "restricted": an image that runs as root, or a chart without a
+# securityContext, is refused by the Kubernetes API server. A free deployment gate that is always on.
+#   kubectl apply -f k8s/namespaces.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: stall-staging
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: stall-prod
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest

@@ -1,0 +1,51 @@
+# An image registry INSIDE your local cluster (Docker Desktop Kubernetes in "kind" mode cannot see images that exist
+# only in your local Docker engine, so they must go through a registry).
+#   kubectl apply -f k8s/registry.yaml
+# PUSH to  localhost:5000   (the LoadBalancer port Docker Desktop publishes on your PC)
+# PULL from localhost:30500 (the NodePort: how each node's kubelet reaches the same registry)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: registry
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: registry
+  namespace: registry
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: registry }
+  template:
+    metadata:
+      labels: { app: registry }
+    spec:
+      containers:
+        - name: registry
+          image: registry:2.8.3
+          ports:
+            - containerPort: 5000
+          readinessProbe:
+            httpGet: { path: /v2/, port: 5000 }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/registry }
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { memory: 256Mi }
+      volumes:
+        - name: data
+          emptyDir: {}     # lab registry: if this Pod restarts, images are gone; the next pipeline run rebuilds them
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: registry
+  namespace: registry
+spec:
+  type: LoadBalancer
+  selector: { app: registry }
+  ports:
+    - port: 5000
+      targetPort: 5000
+      nodePort: 30500

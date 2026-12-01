@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+# build outputs
+out/
+image.tar
+build-info.json
+test-output.txt
+rendered.yaml
+# NEVER commit cluster credentials
+jenkins/kubeconfig
+*.kubeconfig
+.env
