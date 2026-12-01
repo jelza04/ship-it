@@ -1,0 +1,170 @@
+# The Chai Stall CI/CD pipeline on GitHub Actions.
+# test (3 Python versions) + quality gates  ->  build, scan, smoke-test, publish  ->  staging  ->  approval  ->  production
+name: CI/CD
+
+on:
+  push:
+    branches: [main] # every push to main runs the whole pipeline, deploys included
+  pull_request:
+    branches: [main] # a pull request runs only the checks (the deploy jobs require main)
+  workflow_dispatch: # a "Run workflow" button in the Actions tab
+
+# Least privilege: by default the job's token can only READ the code.
+permissions:
+  contents: read
+
+# A new push to a pull request cancels its older run. On main we never cancel (never stop a deploy halfway).
+concurrency:
+  group: ci-cd-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE_NAME: chai-stall
+
+jobs:
+  # ---------------------------------------------------------------- CI: is the code good?
+  test:
+    name: Unit tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13"] # three jobs, in parallel, one per version
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Run the tests
+        working-directory: app
+        run: python -m unittest discover -s tests -v
+
+  quality-gates:
+    name: Secret scan + Helm lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Secret scan
+        run: bash ci/scripts/secret-scan.sh app chart
+      - uses: azure/setup-helm@v4
+      - name: Helm lint + render
+        run: |
+          helm lint chart/chai-stall --set image.tag=ci
+          helm template chai-stall chart/chai-stall -f chart/chai-stall/values-prod.yaml --set image.tag=ci > /dev/null
+
+  # ---------------------------------------------------------------- build ONE image, check it, publish it
+  build:
+    name: Build, scan, smoke-test, publish
+    needs: [test, quality-gates] # waits for ALL test jobs and the gates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # only THIS job may push to GitHub's container registry
+    outputs:
+      image: ${{ steps.vars.outputs.image }}
+      version: ${{ steps.vars.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Work out the image name and version
+        id: vars
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version=1.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build the image
+        run: |
+          docker build --build-arg APP_VERSION=${{ steps.vars.outputs.version }} \
+            -t ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.version }} app
+
+      - name: Scan for vulnerabilities (a CRITICAL finding fails the build)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:0.58.1 \
+            image --no-progress --severity CRITICAL --exit-code 1 \
+            ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.version }}
+
+      - name: Smoke-test the image
+        run: |
+          docker run -d --name smoke -p 8080:8080 ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.version }}
+          for _ in $(seq 1 20); do curl -sf localhost:8080/readyz && break; sleep 1; done
+          curl -sf localhost:8080/api/info | grep -q '"version": "${{ steps.vars.outputs.version }}"'
+          curl -sf -X POST 'localhost:8080/order?item=chai'
+
+      - name: Save the image for the deploy jobs
+        run: docker save ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.version }} -o image.tar
+      - uses: actions/upload-artifact@v5
+        with:
+          name: image
+          path: image.tar
+          retention-days: 3
+
+      - name: Log in to GHCR
+        if: github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }} # created for this run only, expires when it ends
+      - name: Push to GHCR
+        if: github.ref == 'refs/heads/main'
+        run: docker push ${{ steps.vars.outputs.image }}:${{ steps.vars.outputs.version }}
+
+      - name: Keep a build record
+        run: |
+          printf '{"image":"%s","version":"%s","commit":"%s","run":"%s"}\n' \
+            "${{ steps.vars.outputs.image }}" "${{ steps.vars.outputs.version }}" "$GITHUB_SHA" "$GITHUB_RUN_ID" | tee build-info.json
+      - uses: actions/upload-artifact@v5
+        with:
+          name: build-info
+          path: build-info.json
+
+  # ---------------------------------------------------------------- CD: staging, then production
+  deploy-staging:
+    name: Deploy to staging
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          name: image
+      - name: Create a throw-away Kubernetes cluster (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: ci
+      - uses: azure/setup-helm@v4
+      - name: Load the image into the cluster
+        run: |
+          docker load -i image.tar
+          kind load docker-image ${{ needs.build.outputs.image }}:${{ needs.build.outputs.version }} --name ci
+      - name: Create the namespaces
+        run: kubectl apply -f k8s/namespaces.yaml
+      - name: Deploy (helm upgrade + wait + smoke test, rollback on failure)
+        run: bash ci/scripts/deploy.sh staging ${{ needs.build.outputs.image }} ${{ needs.build.outputs.version }}
+
+  deploy-production:
+    name: Deploy to production
+    needs: [build, deploy-staging]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production # add "Required reviewers" to it: a human must approve (section 8.5)
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          name: image
+      - name: Create a throw-away Kubernetes cluster (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: ci
+      - uses: azure/setup-helm@v4
+      - name: Load the image into the cluster
+        run: |
+          docker load -i image.tar
+          kind load docker-image ${{ needs.build.outputs.image }}:${{ needs.build.outputs.version }} --name ci
+      - name: Create the namespaces
+        run: kubectl apply -f k8s/namespaces.yaml
+      - name: Deploy (3 replicas, PDB, NetworkPolicy)
+        run: bash ci/scripts/deploy.sh prod ${{ needs.build.outputs.image }} ${{ needs.build.outputs.version }}
